@@ -417,22 +417,52 @@ async for event in bus.stream():
     ...
 ```
 
-Event classes (all frozen dataclasses):
+Event classes (all frozen dataclasses). **Every event also carries `run_id`** (see below):
 
 | Event | When it fires |
 | --- | --- |
-| `AgentStarted(prompt, model)` | Top of `run` / `run_stream` / `run_with_result` |
-| `TurnStarted(turn)` | Start of each loop iteration, 1-indexed |
-| `ModelRequestSent(turn, messages)` | Immediately before `provider.complete(...)` / `.stream(...)` |
-| `ModelResponseReceived(turn, response)` | Assembled `CompletionResponse` per turn |
-| `ToolExecutionStarted(turn, call)` | Before each tool call in the registry |
-| `ToolExecutionCompleted(turn, call, result, duration_s)` | After each tool call, with wall-time |
-| `UsageUpdated(turn, usage, delta)` | After each response is folded into the tally |
-| `AgentStopped(stop_reason, turns, error=None)` | Terminal; `stop_reason ∈ {"complete", "max_iterations", "cost_ceiling", "error"}` |
+| `AgentStarted(prompt, model, run_id)` | Top of `run` / `run_stream` / `run_with_result` |
+| `TurnStarted(turn, run_id)` | Start of each loop iteration, 1-indexed |
+| `ModelRequestSent(turn, messages, run_id)` | Immediately before `provider.complete(...)` / `.stream(...)` |
+| `ModelResponseReceived(turn, response, run_id)` | Assembled `CompletionResponse` per turn |
+| `ToolExecutionStarted(turn, call, run_id)` | Before each tool call in the registry |
+| `ToolExecutionCompleted(turn, call, result, duration_s, run_id)` | After each tool call, with wall-time |
+| `UsageUpdated(turn, usage, delta, run_id)` | After each response is folded into the tally (`usage` is a snapshot) |
+| `RetryAttemptEvent(turn, attempt, delay, exc_type, exc_message, run_id)` | Before each retry backoff sleep (non-streaming runs only) |
+| `AgentStopped(stop_reason, turns, error=None, run_id="")` | Terminal; `stop_reason ∈ {"complete", "max_iterations", "cost_ceiling", "error", "cancelled", "timeout"}` |
 
 A subscriber that raises is swallowed with a `RuntimeWarning` — observers cannot break the agent loop.
 
 **Events are not interleaved into `run_stream`'s `StreamEvent` iterator.** Subscribe to the bus separately if you want both structured observability and live token deltas.
+
+#### Correlating events to a run
+
+Each entry point stamps every event with a `run_id` — pass your own (e.g. a job id) or let one be generated:
+
+```python
+result = await agent.run_with_result(prompt, run_id="job-42")  # result.run_id == "job-42"
+```
+
+This makes **one long-lived bus across many runs** the right pattern for a worker. `bus.stream()` is designed for a *single* run — it terminates after that run's `AgentStopped`. For workers / audit forwarders, use `bus.subscribe(callback)`, keep one bus, and demux by `event.run_id`:
+
+```python
+bus = EventBus()  # constructed once, lives for the worker's lifetime
+bus.subscribe(lambda e: audit_sink(e.run_id, e))
+# ... for each job: await agent.with_provider(key).run_with_result(prompt, run_id=job_id)
+```
+
+#### Redact before forwarding events off-process
+
+`ModelRequestSent` and `ModelResponseReceived` carry the **full** message / response content — including tool results, which may hold PII, secrets a tool fetched, or raw provider text. The bus is a pure fan-out hub; it does **not** redact. If you forward events to an external system (RabbitMQ, a log pipeline, an audit DB), **redact at your subscriber** before they leave the process:
+
+```python
+def audit_forward(event: Event) -> None:
+    if isinstance(event, (ModelRequestSent, ModelResponseReceived)):
+        event = _strip_sensitive(event)  # your redaction — runs in YOUR callback
+    publish(event)
+
+bus.subscribe(audit_forward)
+```
 
 ### 5.9 Non-raising runs with `AgentResult`
 
@@ -455,7 +485,7 @@ match result.stop_reason:
         print(f"agent crashed: {type(result.error).__name__}: {result.error}")
 ```
 
-`AgentResult` fields: `messages`, `text` (last assistant text), `stop_reason`, `turns`, `usage`, `cost`, `error`.
+`AgentResult` fields: `messages`, `text` (last assistant text), `stop_reason`, `turns`, `usage` (a snapshot), `cost`, `error`, `run_id`.
 
 For the streaming variant:
 
@@ -543,6 +573,40 @@ final = await executor.run(f"Plan:\n{plan}")
 ```
 
 The planner can't write even if a crafted prompt asks it to — the write tools aren't in its registry.
+
+### 5.12 Per-request agents, BYOK keys, and tenant-scoped tools
+
+`UsageTally` accumulates across an agent's whole lifetime and is **not** safe to share across concurrent runs — keep **one agent per request/coroutine**. Two clone helpers make that a one-liner:
+
+- `agent.fresh()` — same provider and config, zeroed `UsageTally`. Use it to reuse a configured agent for per-request accounting.
+- `agent.with_provider(provider, *, tools=None, event_bus=None)` — clone bound to a new provider (the BYOK idiom: a fresh adapter holding a per-run key, so a decrypted key never outlives the request), zeroed usage, optionally swapping the tool registry and bus.
+
+```python
+# A configured "template" agent built once.
+template = Agent(provider=AnthropicAdapter(), model="claude-sonnet-4-6", event_bus=bus)
+
+# Per request: fresh usage + the caller's key + tenant-scoped tools.
+async def handle(req) -> AgentResult:
+    per_tenant_tools = ToolRegistry()
+    per_tenant_tools.register(fetch_contact.with_bound(tenant_id=req.tenant_id))
+    agent = template.with_provider(AnthropicAdapter(api_key=req.key), tools=per_tenant_tools)
+    return await agent.run_with_result(req.prompt, run_id=req.job_id)
+```
+
+Note `tools` is copied **by reference** unless you pass a new registry — pass `tools=` whenever each request binds its own tools (e.g. a per-tenant id via `Tool.with_bound`; see §5.2). A shared `event_bus` is safe across runs because every event carries `run_id`.
+
+#### Hidden / bound tool params
+
+Mark a parameter the model must never see (and never be able to spoof) with `hidden_params`; it is stripped from the tool's schema. Bind a value before registering — the registry rejects a tool with unbound hidden params:
+
+```python
+@tool(hidden_params={"tenant_id"})
+def fetch_contact(tenant_id: str, contact_id: str) -> dict:
+    """Look up a contact. `tenant_id` is injected server-side, not by the model."""
+    ...
+
+registry.register(fetch_contact.with_bound(tenant_id="acct_123"))  # one atomic motion
+```
 
 ---
 
@@ -1402,34 +1466,41 @@ Agent(
     usage: UsageTally = UsageTally(),
     event_bus: EventBus | None = None,     # v0.1.4
     cost_ceiling: float | None = None,     # v0.1.4 — USD
+    wall_clock_timeout: float | None = None,  # v0.2.0 — seconds; non-streaming only
 )
 
-async def run(prompt: str | list[Message]) -> list[Message]
-async def run_stream(prompt: str | list[Message]) -> AsyncIterator[StreamEvent]
-async def run_with_result(prompt: str | list[Message]) -> AgentResult                    # v0.1.4
+async def run(prompt, *, run_id: str | None = None) -> list[Message]
+async def run_stream(prompt, *, run_id=None) -> AsyncIterator[StreamEvent]
+async def run_with_result(prompt, *, run_id=None) -> AgentResult                          # v0.1.4
 async def run_stream_with_result(
-    prompt: str | list[Message],
+    prompt, *, run_id=None,
 ) -> AsyncIterator[StreamEvent | AgentResultEvent]                                        # v0.1.4
 def run_sync(prompt: str | list[Message]) -> list[Message]
 async def count_tokens(prompt: str | list[Message]) -> TokenCount
 def cost() -> Cost
+def fresh() -> Agent                                                                      # v0.2.0
+def with_provider(provider, *, tools=None, event_bus=None) -> Agent                       # v0.2.0
 ```
 
-`run()` / `run_stream()` / `run_sync()` raise `MaxIterationsExceeded` and `CostCeilingExceeded`. The `*_with_result` variants never raise — they fold outcomes into `AgentResult`.
+`run()` / `run_stream()` / `run_sync()` raise `MaxIterationsExceeded` and `CostCeilingExceeded`; `run()` / `run_with_result()` also enforce `wall_clock_timeout` (raising `TimeoutError` / returning `stop_reason="timeout"`). All four entry points emit a terminal `AgentStopped(stop_reason="cancelled")` and re-raise on cancellation. The `*_with_result` variants never raise (except they always re-raise `CancelledError`) — they fold outcomes into `AgentResult`. Every emitted event is tagged with `run_id` (supplied or generated).
 
 ### Tools
 
 ```python
 @tool
-@tool(name=..., description=..., is_read_only=False, is_concurrency_safe=True)
+@tool(name=..., description=..., is_read_only=False, is_concurrency_safe=True,
+      hidden_params=None)                            # v0.2.0 — hidden_params
 
 Tool(name, description, input_schema, fn, is_async,
-     is_read_only=False, is_concurrency_safe=True)    # v0.1.4 flags
+     is_read_only=False, is_concurrency_safe=True,
+     hidden_params=frozenset(), bound_params=frozenset())   # v0.2.0
   .definition() -> ToolDefinition
+  .with_bound(**kwargs) -> Tool                      # v0.2.0 — bind hidden params, hide from schema
+  .pending_hidden_params -> frozenset[str]           # v0.2.0
   async call(**kwargs) -> Any
 
 ToolRegistry()
-  .register(item)
+  .register(item)                                    # raises if item has unbound hidden params
   .register_many(items)
   .get(name) -> Tool
   .definitions() -> list[ToolDefinition]
@@ -1437,8 +1508,8 @@ ToolRegistry()
   async run(calls, *, timeout=None,
             on_start=None, on_complete=None) -> list[ToolResultBlock]
 
-Skill(name=..., description=..., system_prompt=..., tools=[...])
-  .extend(other) -> Skill
+Skill(name=..., description=..., system_prompt=..., tools=[...], metadata=None)  # v0.2.0 metadata
+  .extend(other) -> Skill                            # metadata is NOT carried (becomes None)
   .into_registry() -> ToolRegistry
 ```
 
@@ -1511,19 +1582,21 @@ EventBus()
   .emit(event)
   .stream() -> AsyncIterator[Event]       # SSE-style; ends after next AgentStopped
 
-# Frozen event dataclasses:
-AgentStarted(prompt, model)
-TurnStarted(turn)
-ModelRequestSent(turn, messages)
-ModelResponseReceived(turn, response)
-ToolExecutionStarted(turn, call)
-ToolExecutionCompleted(turn, call, result, duration_s)
-UsageUpdated(turn, usage, delta)
-AgentStopped(stop_reason, turns, error=None)
+# Frozen event dataclasses (every event also carries run_id: str = ""):
+AgentStarted(prompt, model, run_id="")
+TurnStarted(turn, run_id="")
+ModelRequestSent(turn, messages, run_id="")
+ModelResponseReceived(turn, response, run_id="")
+ToolExecutionStarted(turn, call, run_id="")
+ToolExecutionCompleted(turn, call, result, duration_s, run_id="")
+UsageUpdated(turn, usage, delta, run_id="")
+RetryAttemptEvent(turn, attempt, delay, exc_type, exc_message, run_id="")   # v0.2.0
+AgentStopped(stop_reason, turns, error=None, run_id="")
 
-StopReason = Literal["complete", "max_iterations", "cost_ceiling", "error"]
+StopReason = Literal["complete", "max_iterations", "cost_ceiling", "error", "cancelled", "timeout"]
 Event = AgentStarted | TurnStarted | ModelRequestSent | ModelResponseReceived
-      | ToolExecutionStarted | ToolExecutionCompleted | UsageUpdated | AgentStopped
+      | ToolExecutionStarted | ToolExecutionCompleted | UsageUpdated
+      | RetryAttemptEvent | AgentStopped
 ```
 
 A subscriber that raises is swallowed with a `RuntimeWarning` — observers cannot break the agent loop. Events are **not** interleaved into `run_stream`'s `StreamEvent` iterator; subscribe to the bus separately to observe a streaming run.
@@ -1531,9 +1604,11 @@ A subscriber that raises is swallowed with a `RuntimeWarning` — observers cann
 ### Result types (v0.1.4)
 
 ```python
-AgentResult(messages, text, stop_reason, turns, usage, cost, error)
+AgentResult(messages, text, stop_reason, turns, usage, cost, error, run_id="")  # run_id: v0.2.0
 AgentResultEvent(result: AgentResult)    # terminal event from run_stream_with_result
 ```
+
+`AgentResult.usage` is a **snapshot** taken when the result is built — it does not alias the live `agent.usage` and will not mutate on a subsequent run.
 
 ### Providers
 

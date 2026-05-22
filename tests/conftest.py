@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
@@ -39,12 +40,26 @@ class FakeAdapter(ProviderAdapter):
         responses: Iterable[CompletionResponse],
         *,
         stream_scripts: Iterable[list[StreamEvent]] | None = None,
+        block: asyncio.Event | None = None,
+        entered: asyncio.Event | None = None,
     ) -> None:
         self._responses: list[CompletionResponse] = list(responses)
         self._stream_scripts: list[list[StreamEvent]] | None = (
             [list(s) for s in stream_scripts] if stream_scripts is not None else None
         )
         self.calls: list[dict[str, Any]] = []
+        # When `block` is set, `complete()` / `stream()` suspend on it before
+        # returning — letting a test cancel the task or trip a wall-clock
+        # timeout mid-call. `entered` (if set) is fired once the call is
+        # in-flight, so the test knows the run has reached the provider.
+        self._block = block
+        self._entered = entered
+
+    async def _gate(self) -> None:
+        if self._entered is not None:
+            self._entered.set()
+        if self._block is not None:
+            await self._block.wait()
 
     async def complete(
         self,
@@ -67,6 +82,7 @@ class FakeAdapter(ProviderAdapter):
                 "kwargs": kwargs,
             }
         )
+        await self._gate()
         if not self._responses:
             raise AssertionError("FakeAdapter out of scripted responses")
         return self._responses.pop(0)
@@ -92,6 +108,7 @@ class FakeAdapter(ProviderAdapter):
                 "kwargs": kwargs,
             }
         )
+        await self._gate()
         if self._stream_scripts is not None:
             if not self._stream_scripts:
                 raise AssertionError("FakeAdapter out of scripted stream sequences")

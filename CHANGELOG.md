@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-05-22
+
+This release hardens the agent loop and event pipeline for multi-tenant orchestrators. It is **additive** — the only contract change is a bugfix (usage snapshots, below) and new `StopReason` members.
+
+### Added
+- **Run correlation (`run_id`).** Every event dataclass and `AgentResult` now carry `run_id: str`. Each entry point (`run`, `run_stream`, `run_with_result`, `run_stream_with_result`) accepts `run_id: str | None = None` — pass your own (e.g. a job id) or one is generated (`uuid4().hex`). It is stamped on every event at a single `_emit` chokepoint, so a long-lived `EventBus` shared across many runs can de-multiplex by `event.run_id`.
+- **`wall_clock_timeout`.** New `Agent.wall_clock_timeout: float | None = None` (seconds) bounds the non-streaming run via `asyncio.wait_for`. On expiry, `run()` raises `TimeoutError` and `run_with_result()` returns `stop_reason="timeout"`; both emit a terminal `AgentStopped(stop_reason="timeout")`. Composes with `tool_timeout` (the inner per-tool timeout fires first). Streaming is not bounded.
+- **Cancellation is observable.** `StopReason` gains `"cancelled"` and `"timeout"`. When a run is cancelled, every entry point emits a terminal `AgentStopped(stop_reason="cancelled")` and re-raises `CancelledError` (never swallowed, including by the `*_with_result` variants).
+- **`RetryAttemptEvent`.** New bus event `RetryAttemptEvent(turn, attempt, delay, exc_type, exc_message, run_id)` emitted before each retry backoff sleep (non-streaming runs only). The exception is stringified — no live SDK exception is placed on the bus.
+- **Per-run clone helpers.** `Agent.fresh()` returns a clone with a zeroed `UsageTally`; `Agent.with_provider(provider, *, tools=None, event_bus=None)` clones bound to a new provider (the BYOK idiom) with zeroed usage and optional registry / bus overrides.
+- **Hidden / bound tool params.** `@tool(hidden_params={...})` strips those parameters from the generated `input_schema` (the model never sees them and can't spoof them). `Tool.with_bound(**kwargs)` returns a new tool with the values bound (`functools.partial`, preserving `is_async`). `ToolRegistry.register()` now raises if a registered tool still has unbound hidden params — fail fast at setup, not at first model call.
+- **`Skill.metadata`.** New optional `metadata: dict[str, Any] | None = None` on `Skill` (functional and class-style), for carrying external IDs. Not merged by `extend()`.
+- **`UsageTally.snapshot()`** returns a detached copy of the tally.
+- **API-stability matrix.** `ARCHITECTURE.md` §9 documents the stable (SemVer) vs. internal surface.
+- New public export: `RetryAttemptEvent`.
+
+### Fixed
+- **`AgentResult.usage` and `UsageUpdated.usage` no longer alias the live tally.** Both are now snapshots, so capturing usage and then reusing the same `Agent` for another run no longer mutates the captured value. (Behavior change: code that relied on the alias updating after capture — a bug — will now see frozen values.)
+
+### Changed
+- `Development Status` bumped from `3 - Alpha` to `4 - Beta`.
+
+### Notes
+- **Event redaction stays the consumer's job.** `ModelRequestSent` / `ModelResponseReceived` carry full message/response content; `EventBus` is a pure fan-out hub and does not transform events. Redact at your subscriber before forwarding off-process (documented in `GUIDE.md` §5.8).
+- Terminal `cancelled` / `timeout` events are emitted at the entry-point boundary, not inside `_run_loop`, because only the boundary can distinguish an external cancel from a wall-clock expiry.
+- The full v0.1.4 test suite passes unchanged; new feature, edge-case, and use-case scenario tests cover the additions (multi-tenant shared-bus demux, BYOK isolation, tenant-scoped tools, audit-row capture, stale-job cancellation, nested agents).
+
 ## [0.1.4] - 2026-04-22
 
 ### Added

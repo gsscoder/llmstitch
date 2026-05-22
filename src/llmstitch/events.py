@@ -27,36 +27,41 @@ from .types import (
     UsageTally,
 )
 
-StopReason = Literal["complete", "max_iterations", "cost_ceiling", "error"]
+StopReason = Literal["complete", "max_iterations", "cost_ceiling", "error", "cancelled", "timeout"]
 
 
 @dataclass(frozen=True, slots=True)
 class AgentStarted:
     prompt: str | list[Message]
     model: str
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class TurnStarted:
     turn: int
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class ModelRequestSent:
     turn: int
     messages: list[Message]
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class ModelResponseReceived:
     turn: int
     response: CompletionResponse
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class ToolExecutionStarted:
     turn: int
     call: ToolUseBlock
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +70,7 @@ class ToolExecutionCompleted:
     call: ToolUseBlock
     result: ToolResultBlock
     duration_s: float
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +78,17 @@ class UsageUpdated:
     turn: int
     usage: UsageTally
     delta: dict[str, int] | None
+    run_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RetryAttemptEvent:
+    turn: int
+    attempt: int
+    delay: float
+    exc_type: str
+    exc_message: str
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +96,7 @@ class AgentStopped:
     stop_reason: StopReason
     turns: int
     error: Exception | None = None
+    run_id: str = ""
 
 
 Event = (
@@ -89,6 +107,7 @@ Event = (
     | ToolExecutionStarted
     | ToolExecutionCompleted
     | UsageUpdated
+    | RetryAttemptEvent
     | AgentStopped
 )
 
@@ -168,6 +187,7 @@ __all__ = [
     "EventBus",
     "ModelRequestSent",
     "ModelResponseReceived",
+    "RetryAttemptEvent",
     "StopReason",
     "ToolExecutionCompleted",
     "ToolExecutionStarted",

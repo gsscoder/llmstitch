@@ -32,6 +32,7 @@ class AgentResult:
     usage: UsageTally
     cost: Cost | None
     error: Exception | None = None
+    run_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
