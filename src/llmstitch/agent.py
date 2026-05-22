@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -11,9 +12,11 @@ from .errors import CostCeilingExceeded, MaxIterationsExceeded
 from .events import (
     AgentStarted,
     AgentStopped,
+    Event,
     EventBus,
     ModelRequestSent,
     ModelResponseReceived,
+    RetryAttemptEvent,
     StopReason,
     ToolExecutionCompleted,
     ToolExecutionStarted,
@@ -55,28 +58,47 @@ class Agent:
     usage: UsageTally = field(default_factory=UsageTally)
     event_bus: EventBus | None = None
     cost_ceiling: float | None = None
+    wall_clock_timeout: float | None = None
+    _run_id: str = field(default="", init=False, repr=False, compare=False)
 
-    async def run(self, prompt: str | list[Message]) -> list[Message]:
+    async def run(self, prompt: str | list[Message], *, run_id: str | None = None) -> list[Message]:
         """Drive the model → tool → model loop until the model stops calling tools.
 
         Returns the full message history (including the final assistant message).
-        Raises `MaxIterationsExceeded` if the loop overruns, or
-        `CostCeilingExceeded` if a configured ceiling is crossed.
+        Raises `MaxIterationsExceeded` if the loop overruns, `CostCeilingExceeded`
+        if a configured ceiling is crossed, `TimeoutError` if `wall_clock_timeout`
+        elapses, or re-raises `CancelledError` if the run is cancelled. Pass
+        `run_id` to tag every emitted event (else one is generated).
         """
+        self._run_id = run_id or uuid.uuid4().hex
         messages = self._normalize_prompt(prompt)
         self._emit(AgentStarted(prompt=prompt, model=self.model))
-        await self._run_loop(messages, prompt_for_event=prompt)
+        try:
+            await self._run_under_timeout(messages)
+        except asyncio.TimeoutError:
+            self._emit(AgentStopped(stop_reason="timeout", turns=self.usage.turns))
+            raise
+        except asyncio.CancelledError:
+            self._emit(AgentStopped(stop_reason="cancelled", turns=self.usage.turns))
+            raise
         return messages
 
-    async def _run_loop(
-        self,
-        messages: list[Message],
-        *,
-        prompt_for_event: str | list[Message] | None = None,
-    ) -> None:
-        """Shared non-streaming loop body. Mutates `messages` in place."""
-        del prompt_for_event  # reserved for future hooks; AgentStarted already emitted
-        policy = self._instrumented_policy()
+    async def _run_under_timeout(self, messages: list[Message]) -> None:
+        """Run `_run_loop`, bounded by `wall_clock_timeout` when configured."""
+        if self.wall_clock_timeout is None:
+            await self._run_loop(messages)
+        else:
+            await asyncio.wait_for(self._run_loop(messages), self.wall_clock_timeout)
+
+    async def _run_loop(self, messages: list[Message]) -> None:
+        """Shared non-streaming loop body. Mutates `messages` in place.
+
+        Emits terminal `AgentStopped` events only for outcomes it can name
+        unambiguously (`complete`, `max_iterations`, `cost_ceiling`, `error`).
+        `CancelledError` / `TimeoutError` are re-raised bare — the calling
+        entry point owns the `cancelled` / `timeout` terminal events, since
+        only it can tell a wall-clock cancel from an external one.
+        """
 
         async def _complete() -> CompletionResponse:
             self.usage.record_call()
@@ -86,11 +108,13 @@ class Agent:
             for turn in range(1, self.max_iterations + 1):
                 self._emit(TurnStarted(turn=turn))
                 self._emit(ModelRequestSent(turn=turn, messages=list(messages)))
-                response = await retry_call(policy, _complete)
+                response = await retry_call(self._instrumented_policy(turn), _complete)
                 self._emit(ModelResponseReceived(turn=turn, response=response))
                 if not await self._apply_response(response, messages, turn=turn):
                     self._emit(AgentStopped(stop_reason="complete", turns=self.usage.turns))
                     return
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            raise  # boundary owns the cancelled/timeout terminal event
         except BaseException as exc:
             self._emit_stopped_for(exc)
             raise
@@ -100,14 +124,18 @@ class Agent:
             f"Agent exceeded max_iterations={self.max_iterations} without terminating"
         )
 
-    async def run_stream(self, prompt: str | list[Message]) -> AsyncIterator[StreamEvent]:
+    async def run_stream(
+        self, prompt: str | list[Message], *, run_id: str | None = None
+    ) -> AsyncIterator[StreamEvent]:
         """Drive the model → tool → model loop, yielding events per model turn.
 
         Tool execution happens silently between turns (tool results are computed
         locally, not streamed). Each model turn emits one `StreamDone` event
         carrying that turn's assembled `CompletionResponse`; the stream ends
-        when the model produces a turn with no tool calls.
+        when the model produces a turn with no tool calls. `wall_clock_timeout`
+        does not apply to streaming.
         """
+        self._run_id = run_id or uuid.uuid4().hex
         messages = self._normalize_prompt(prompt)
         self._emit(AgentStarted(prompt=prompt, model=self.model))
 
@@ -131,6 +159,9 @@ class Agent:
                 if not await self._apply_response(final_response, messages, turn=turn):
                     self._emit(AgentStopped(stop_reason="complete", turns=self.usage.turns))
                     return
+        except asyncio.CancelledError:
+            self._emit(AgentStopped(stop_reason="cancelled", turns=self.usage.turns))
+            raise
         except BaseException as exc:
             self._emit_stopped_for(exc)
             raise
@@ -144,39 +175,51 @@ class Agent:
         """Synchronous wrapper around `run()` for scripts and REPL use."""
         return asyncio.run(self.run(prompt))
 
-    async def run_with_result(self, prompt: str | list[Message]) -> AgentResult:
+    async def run_with_result(
+        self, prompt: str | list[Message], *, run_id: str | None = None
+    ) -> AgentResult:
         """Non-raising variant of `run()` that packages outcomes into `AgentResult`.
 
-        Catches `MaxIterationsExceeded`, `CostCeilingExceeded`, and any other
-        exception raised by the provider or tool execution; never propagates.
-        Always returns partial message history alongside a populated
-        `stop_reason` and (when relevant) the captured `error`.
+        Catches `MaxIterationsExceeded`, `CostCeilingExceeded`, a wall-clock
+        `TimeoutError`, and any other exception raised by the provider or tool
+        execution; never propagates them. `CancelledError` is the exception:
+        cancellation is always re-raised (never swallowed into a result), after
+        emitting a terminal `cancelled` event.
         """
+        self._run_id = run_id or uuid.uuid4().hex
         messages = self._normalize_prompt(prompt)
         self._emit(AgentStarted(prompt=prompt, model=self.model))
         stop_reason: StopReason = "complete"
         error: Exception | None = None
         try:
-            await self._run_loop(messages)
+            await self._run_under_timeout(messages)
         except MaxIterationsExceeded:
             stop_reason = "max_iterations"
         except CostCeilingExceeded as exc:
             stop_reason = "cost_ceiling"
             error = exc
+        except asyncio.TimeoutError:
+            stop_reason = "timeout"
+            self._emit(AgentStopped(stop_reason="timeout", turns=self.usage.turns))
+        except asyncio.CancelledError:
+            self._emit(AgentStopped(stop_reason="cancelled", turns=self.usage.turns))
+            raise
         except Exception as exc:  # noqa: BLE001 — caller opted into non-raising
             stop_reason = "error"
             error = exc
         return self._build_result(messages, stop_reason=stop_reason, error=error)
 
     async def run_stream_with_result(
-        self, prompt: str | list[Message]
+        self, prompt: str | list[Message], *, run_id: str | None = None
     ) -> AsyncIterator[StreamEvent | AgentResultEvent]:
         """Non-raising streaming variant. Yields `StreamEvent`s, then `AgentResultEvent`.
 
         Tool results and message history are reconstructed from what the caller
         observes — same mechanism `run_stream` uses internally. Caller should
-        iterate until the terminal `AgentResultEvent`.
+        iterate until the terminal `AgentResultEvent`. `CancelledError` is
+        re-raised (after a `cancelled` event), never folded into a result.
         """
+        self._run_id = run_id or uuid.uuid4().hex
         messages: list[Message] = self._normalize_prompt(prompt)
         stop_reason: StopReason = "complete"
         error: Exception | None = None
@@ -208,6 +251,9 @@ class Agent:
         except CostCeilingExceeded as exc:
             stop_reason = "cost_ceiling"
             error = exc
+        except asyncio.CancelledError:
+            self._emit(AgentStopped(stop_reason="cancelled", turns=self.usage.turns))
+            raise
         except Exception as exc:  # noqa: BLE001 — caller opted into non-raising
             stop_reason = "error"
             error = exc
@@ -216,6 +262,37 @@ class Agent:
         yield AgentResultEvent(
             result=self._build_result(messages, stop_reason=stop_reason, error=error)
         )
+
+    def with_provider(
+        self,
+        provider: ProviderAdapter,
+        *,
+        tools: ToolRegistry | None = None,
+        event_bus: EventBus | None = None,
+    ) -> Agent:
+        """Return a clone bound to `provider`, with a zeroed `UsageTally`.
+
+        The BYOK idiom: build a fresh adapter holding the per-run key and clone
+        the agent for that run, so a decrypted key never outlives the request.
+        `tools` and `event_bus` are copied by reference unless overridden — pass
+        `tools=` when each run needs its own registry (e.g. per-tenant tools
+        bound via `Tool.with_bound`). A shared bus is safe across runs because
+        every event carries the run's `run_id`.
+        """
+        clone = replace(self, provider=provider, usage=UsageTally())
+        if tools is not None:
+            clone.tools = tools
+        if event_bus is not None:
+            clone.event_bus = event_bus
+        return clone
+
+    def fresh(self) -> Agent:
+        """Return a clone with a zeroed `UsageTally`, same provider and config.
+
+        The explicit single-line idiom for per-request accounting when reusing
+        one configured agent: `agent.fresh().run_with_result(prompt)`.
+        """
+        return replace(self, usage=UsageTally())
 
     async def count_tokens(self, prompt: str | list[Message]) -> TokenCount:
         """Count input tokens for `prompt` as if `run(prompt)` were about to be called.
@@ -277,7 +354,7 @@ class Agent:
         `False` if it should stop (the model produced a final response).
         """
         self.usage.add(response.usage)
-        self._emit(UsageUpdated(turn=turn, usage=self.usage, delta=response.usage))
+        self._emit(UsageUpdated(turn=turn, usage=self.usage.snapshot(), delta=response.usage))
         self._check_cost_ceiling()
         messages.append(Message(role="assistant", content=list(response.content)))
         tool_uses = response.tool_uses()
@@ -317,23 +394,22 @@ class Agent:
         if spent > self.cost_ceiling:
             raise CostCeilingExceeded(spent=spent, ceiling=self.cost_ceiling)
 
-    def _emit(
-        self,
-        event: AgentStarted
-        | TurnStarted
-        | ModelRequestSent
-        | ModelResponseReceived
-        | ToolExecutionStarted
-        | ToolExecutionCompleted
-        | UsageUpdated
-        | AgentStopped,
-    ) -> None:
-        """Dispatch an event to the configured bus (no-op when none)."""
+    def _emit(self, event: Event) -> None:
+        """Dispatch an event to the configured bus (no-op when none).
+
+        Stamps the current `run_id` at this single chokepoint so call sites
+        never have to thread it through.
+        """
         if self.event_bus is not None:
-            self.event_bus.emit(event)
+            self.event_bus.emit(replace(event, run_id=self._run_id))
 
     def _emit_stopped_for(self, exc: BaseException) -> None:
-        """Emit the correct terminal `AgentStopped` for an exception about to propagate."""
+        """Emit the correct terminal `AgentStopped` for an exception about to propagate.
+
+        Only called for exceptions `_run_loop` / the streaming loops own —
+        cancellation and wall-clock timeout are handled at the entry-point
+        boundary, not here.
+        """
         if isinstance(exc, MaxIterationsExceeded):
             self._emit(AgentStopped(stop_reason="max_iterations", turns=self.usage.turns))
         elif isinstance(exc, CostCeilingExceeded):
@@ -362,17 +438,19 @@ class Agent:
             text=text,
             stop_reason=stop_reason,
             turns=self.usage.turns,
-            usage=self.usage,
+            usage=self.usage.snapshot(),
             cost=self.cost(),
             error=error,
+            run_id=self._run_id,
         )
 
-    def _instrumented_policy(self) -> RetryPolicy | None:
-        """Return `retry_policy` with `on_retry` wrapped so `usage.retries` ticks.
+    def _instrumented_policy(self, turn: int) -> RetryPolicy | None:
+        """Return `retry_policy` with `on_retry` wrapped for this turn.
 
-        Preserves the user's own `on_retry` callback (called after ours).
-        Returns `None` when no policy is configured — `retry_call` then
-        short-circuits with zero overhead.
+        The wrapper ticks `usage.retries` and emits a `RetryAttemptEvent`
+        (closing over `turn`) before forwarding to the user's own `on_retry`
+        callback. Returns `None` when no policy is configured — `retry_call`
+        then short-circuits with zero overhead.
         """
         policy = self.retry_policy
         if policy is None:
@@ -381,6 +459,15 @@ class Agent:
 
         def _count_and_forward(attempt: RetryAttempt) -> None:
             self.usage.record_retry()
+            self._emit(
+                RetryAttemptEvent(
+                    turn=turn,
+                    attempt=attempt.attempt,
+                    delay=attempt.delay,
+                    exc_type=type(attempt.exc).__name__,
+                    exc_message=str(attempt.exc),
+                )
+            )
             if user_cb is not None:
                 user_cb(attempt)
 

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import re
 import time
 import types as _pytypes
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from .types import ToolDefinition, ToolResultBlock, ToolUseBlock
@@ -138,12 +139,40 @@ class Tool:
     is_async: bool
     is_read_only: bool = False
     is_concurrency_safe: bool = True
+    hidden_params: frozenset[str] = frozenset()
+    bound_params: frozenset[str] = frozenset()
 
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
             name=self.name,
             description=self.description,
             input_schema=self.input_schema,
+        )
+
+    @property
+    def pending_hidden_params(self) -> frozenset[str]:
+        """Declared hidden params that have not yet been bound via `with_bound`."""
+        return self.hidden_params - self.bound_params
+
+    def with_bound(self, **kwargs: Any) -> Tool:
+        """Return a copy with `kwargs` bound, hidden from the model's schema.
+
+        Only params declared in `hidden_params` may be bound — binding any
+        other name raises. `is_async` is copied verbatim (not recomputed):
+        `inspect.iscoroutinefunction(functools.partial(...))` is unreliable,
+        so re-deriving it would silently mis-dispatch async tools.
+        """
+        unknown = set(kwargs) - self.hidden_params
+        if unknown:
+            raise ValueError(
+                f"Tool '{self.name}'.with_bound() got non-hidden param(s) "
+                f"{sorted(unknown)}; only declared hidden_params "
+                f"{sorted(self.hidden_params)} may be bound."
+            )
+        return replace(
+            self,
+            fn=functools.partial(self.fn, **kwargs),
+            bound_params=self.bound_params | frozenset(kwargs),
         )
 
     async def call(self, **kwargs: Any) -> Any:
@@ -159,14 +188,31 @@ def tool(
     description: str | None = None,
     is_read_only: bool = False,
     is_concurrency_safe: bool = True,
+    hidden_params: set[str] | None = None,
 ) -> Any:
     """Decorator that turns a function into a `Tool`.
 
     Can be used as `@tool` or `@tool(name="x", description="y")`.
+
+    `hidden_params` names parameters that must never be exposed to the model
+    (e.g. a tenant id). They are stripped from `input_schema` here and must be
+    supplied via `Tool.with_bound(...)` before the tool is registered — the
+    registry rejects a tool with unbound hidden params.
     """
+    hp = frozenset(hidden_params or ())
 
     def _wrap(f: ToolFunc) -> Tool:
         summary, schema = build_schema(f)
+        if hp:
+            props = schema.get("properties")
+            if isinstance(props, dict):
+                for pname in hp:
+                    props.pop(pname, None)
+            required = schema.get("required")
+            if isinstance(required, list):
+                schema["required"] = [r for r in required if r not in hp]
+                if not schema["required"]:
+                    del schema["required"]
         return Tool(
             name=name or f.__name__,
             description=description or summary or f.__name__,
@@ -175,6 +221,7 @@ def tool(
             is_async=inspect.iscoroutinefunction(f),
             is_read_only=is_read_only,
             is_concurrency_safe=is_concurrency_safe,
+            hidden_params=hp,
         )
 
     if fn is None:
@@ -188,6 +235,12 @@ class ToolRegistry:
 
     def register(self, item: Tool | ToolFunc) -> Tool:
         t = item if isinstance(item, Tool) else tool(item)
+        pending = t.pending_hidden_params
+        if pending:
+            raise ValueError(
+                f"Tool '{t.name}' has unbound hidden params {sorted(pending)}; "
+                f"bind them with .with_bound(...) before registering."
+            )
         self._tools[t.name] = t
         return t
 
@@ -318,6 +371,7 @@ class Skill:
     description: str = ""
     system_prompt: str = ""
     tools: list[Tool] = []  # noqa: RUF012 — intentional class-level default
+    metadata: dict[str, Any] | None = None
 
     def __init__(
         self,
@@ -325,15 +379,21 @@ class Skill:
         description: str | None = None,
         system_prompt: str | None = None,
         tools: list[Tool] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         cls = type(self)
         self.name = name if name is not None else cls.name
         self.description = description if description is not None else cls.description
         self.system_prompt = system_prompt if system_prompt is not None else cls.system_prompt
         self.tools = list(tools) if tools is not None else list(cls.tools)
+        self.metadata = metadata if metadata is not None else cls.metadata
 
     def extend(self, other: Skill) -> Skill:
-        """Return a new Skill that concatenates prompts and merges tools by name."""
+        """Return a new Skill that concatenates prompts and merges tools by name.
+
+        `metadata` is not merged — the combined skill's `metadata` is `None`.
+        Re-attach it on the result if you need IDs to survive an `extend()`.
+        """
         merged_prompt = (
             f"{self.system_prompt}\n\n{other.system_prompt}".strip()
             if self.system_prompt and other.system_prompt

@@ -51,7 +51,10 @@ print(messages[-1].content)
 - **Usage and cost** — `agent.usage` (a `UsageTally`) accumulates tokens, turns, API calls, and retries across a run; `agent.cost()` prices it against a `Pricing` rate card in USD.
 - **Observability** — attach an `EventBus` and subscribe (sync callback or async iterator) to per-turn model / tool / usage / stop events. Zero overhead when unused.
 - **Cost ceiling** — set `cost_ceiling=` (USD) and the run halts mid-loop if accumulated spend crosses it. Retries don't double-charge.
-- **Non-raising `run_with_result()`** — structured `AgentResult` with `stop_reason ∈ {"complete", "max_iterations", "cost_ceiling", "error"}` so service code never has to catch.
+- **Non-raising `run_with_result()`** — structured `AgentResult` with `stop_reason ∈ {"complete", "max_iterations", "cost_ceiling", "error", "cancelled", "timeout"}` so service code never has to catch.
+- **Per-request agents & BYOK** — `agent.fresh()` / `agent.with_provider(adapter)` clone with a zeroed `UsageTally`; pass `run_id=` to tag every event for audit correlation across a shared bus.
+- **Wall-clock timeout** — `wall_clock_timeout=` bounds a non-streaming run; on expiry it emits `AgentStopped("timeout")` and raises `TimeoutError` (or returns `stop_reason="timeout"`).
+- **Hidden tool params** — `@tool(hidden_params={"tenant_id"})` + `tool.with_bound(tenant_id=...)` injects scoped args the model never sees and can't spoof.
 - **Concurrency-aware tools** — `@tool(is_read_only=True, is_concurrency_safe=False)` annotates tools; mixed-safety batches run sequentially, all-safe batches parallelize with `asyncio.gather`.
 - **Skills** — bundle a system prompt with a set of tools; compose with `.extend()`.
 - **PEP 561 typed** — ships with `py.typed`, fully checked under `mypy --strict`.
@@ -148,7 +151,9 @@ bus.subscribe(on_event)                          # also supports `async for even
 agent = Agent(provider=AnthropicAdapter(), model="claude-opus-4-7", event_bus=bus)
 ```
 
-`EventBus` emits frozen dataclasses for every phase of the run — `AgentStarted`, `TurnStarted`, `ModelRequestSent`, `ModelResponseReceived`, `ToolExecutionStarted`/`Completed`, `UsageUpdated`, `AgentStopped`. Subscriber exceptions are swallowed with a `RuntimeWarning` so observers cannot break the agent loop. Events flow through the bus only — they are **not** interleaved into `run_stream`'s `StreamEvent` iterator.
+`EventBus` emits frozen dataclasses for every phase of the run — `AgentStarted`, `TurnStarted`, `ModelRequestSent`, `ModelResponseReceived`, `ToolExecutionStarted`/`Completed`, `UsageUpdated`, `RetryAttemptEvent`, `AgentStopped`. Every event carries a `run_id` (supplied via `run(prompt, run_id=...)` or generated) so one long-lived bus can demux many runs. Subscriber exceptions are swallowed with a `RuntimeWarning` so observers cannot break the agent loop. Events flow through the bus only — they are **not** interleaved into `run_stream`'s `StreamEvent` iterator.
+
+`ModelRequestSent` / `ModelResponseReceived` carry the **full** message and response content (including tool results). The bus does not redact — if you forward events off-process, redact in your subscriber first.
 
 ## Cost ceiling and non-raising runs
 
@@ -200,7 +205,7 @@ See [`GUIDE.md`](GUIDE.md) for a full walkthrough — core concepts, recipes, te
 
 ## Status
 
-Alpha. MCP support and structured-output helpers are on the roadmap. See [CHANGELOG.md](CHANGELOG.md) for release history and [ARCHITECTURE.md](ARCHITECTURE.md) for a walkthrough of how the library is put together.
+Beta. MCP support and structured-output helpers are on the roadmap. See [CHANGELOG.md](CHANGELOG.md) for release history, [ARCHITECTURE.md](ARCHITECTURE.md) §9 for the API-stability matrix, and a walkthrough of how the library is put together.
 
 ## License
 

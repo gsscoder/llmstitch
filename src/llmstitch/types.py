@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -204,6 +204,15 @@ class UsageTally:
         self.turns = 0
         self.api_calls = 0
         self.retries = 0
+
+    def snapshot(self) -> UsageTally:
+        """Return a detached copy of the tally.
+
+        Use this before stashing usage somewhere that outlives the run (an
+        audit row, an event payload) — the live tally keeps mutating as the
+        agent runs, so a bare reference would alias those later mutations.
+        """
+        return replace(self)
 
 
 @dataclass(frozen=True, slots=True)

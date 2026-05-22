@@ -94,6 +94,11 @@ One dataclass (`Agent`) with three driver methods — `run` (async), `run_sync` 
 | `retry_policy` | `None` | Optional `RetryPolicy`; see §3.6. |
 | `pricing` | `Pricing(1.00, 2.00)` | **Placeholder rates** — pass a real `Pricing(...)` for accurate `cost()`. |
 | `usage` | `UsageTally()` | Mutated in place as the agent runs; inspect or `reset()` any time. |
+| `event_bus` | `None` | Optional `EventBus`; emission is a no-op when unset. |
+| `cost_ceiling` | `None` | USD ceiling; crossing it raises `CostCeilingExceeded`. |
+| `wall_clock_timeout` | `None` | Seconds; bounds `run` / `run_with_result` via `asyncio.wait_for`. Non-streaming only. |
+
+Per-run identity and isolation (v0.2.0): every entry point accepts `run_id=` and stamps it on every emitted event (and on `AgentResult`) at the single `_emit` chokepoint — so a long-lived bus shared across runs can demux by `run_id`. `with_provider(provider, *, tools=None, event_bus=None)` and `fresh()` return clones with a zeroed `UsageTally` for the per-request / BYOK pattern. Cancellation and wall-clock timeout terminal events are owned by the entry-point boundary (not `_run_loop`), because only the boundary can tell an external cancel (`CancelledError` → `stop_reason="cancelled"`) from a wall-clock expiry (`asyncio.wait_for` → `TimeoutError` → `stop_reason="timeout"`).
 
 The non-streaming loop (`src/llmstitch/agent.py:44`):
 
@@ -209,7 +214,9 @@ Identity: on a successful run with usage-reporting providers, `api_calls == turn
 
 `UsageTally.cost(pricing: Pricing) -> Cost` computes USD totals at the given per-1M-token rates. `Agent.cost()` is the sugar — it prices `self.usage` against `self.pricing`. The default `Pricing(1.00, 2.00)` is **a placeholder, not any real model's rates**; there is deliberately no built-in per-model rate table because vendor prices change and a stale source of truth in the library is worse than making the caller paste numbers from the rate card.
 
-Concurrency: `UsageTally` is not safe to mutate from multiple coroutines running against the same `Agent` — neither is the run loop itself. If you need per-request accounting, run one `Agent` per logical session or `reset()` between batches.
+Concurrency: `UsageTally` is not safe to mutate from multiple coroutines running against the same `Agent` — neither is the run loop itself. If you need per-request accounting, run one `Agent` per logical session, use `agent.fresh()` per request, or `reset()` between batches.
+
+Snapshots (v0.2.0): the live `UsageTally` is mutated in place, so anything that outlives the run must take a copy. `UsageTally.snapshot()` returns a detached copy; `AgentResult.usage` and the `UsageUpdated` event payload are both snapshots, not aliases of the live tally — capturing them and reusing the agent no longer corrupts the captured value.
 
 ### 3.8 `__init__.py` — the curated public surface
 
@@ -415,3 +422,16 @@ Landed in v0.1.3:
 - **Agent refactor** — `run()` and `run_stream()` share the `_normalize_prompt` / `_provider_kwargs` / `_apply_response` helpers; `count_tokens()` reuses `_normalize_prompt`. No behavior change; test suite unchanged.
 
 Adding any of the remaining items is a v0.2.x (minor-bump) concern and likely requires extending `ProviderAdapter` — do that behind default implementations that degrade gracefully, so existing adapters don't all need to change at once.
+
+---
+
+## 9. API stability
+
+As of v0.2.0 (beta), the public surface follows SemVer. Wrapper authors and downstream integrators should depend only on the **stable** surface.
+
+**Stable — follows SemVer:**
+`Agent` (incl. `run`, `run_stream`, `run_sync`, `run_with_result`, `run_stream_with_result`, `count_tokens`, `cost`, `with_provider`, `fresh`, and the `run_id=` kwarg), `ProviderAdapter`, `tool` / `Tool` (incl. `hidden_params`, `with_bound`), `ToolRegistry`, `Skill` (incl. `metadata`), `EventBus`, every event dataclass and the `Event` / `StopReason` unions, `RetryPolicy`, `RetryAttempt`, `Pricing`, `UsageTally` (incl. `snapshot`), `Cost`, `TokenCount`, `CompletionResponse`, `Message` and the content-block / streaming types, `AgentResult` / `AgentResultEvent`, `MaxIterationsExceeded`, `CostCeilingExceeded`. The concrete adapters under `llmstitch.providers.<name>` are stable but deliberately not re-exported at the top level (keeps `import llmstitch` SDK-free).
+
+**Internal — may change in any minor release:** any name with a leading underscore, including `Agent._run_loop`, `_run_under_timeout`, `_apply_response`, `_run_tools`, `_normalize_prompt`, `_provider_kwargs`, `_emit`, `_emit_stopped_for`, `_check_cost_ceiling`, `_build_result`, `_instrumented_policy`, and an adapter's `translate_*` / `parse_response` statics. These are the seams `run` / `run_stream` share; do not subclass-and-override them as extension points. To extend, implement `ProviderAdapter` (§7.1) or wrap the stable surface.
+
+Events gaining new fields (always defaulted) and `StopReason` / `Event` gaining new members are **additive** changes shipped in minor releases — exhaustive `match` ladders over `StopReason` should include a fallback or be updated when new members land.
