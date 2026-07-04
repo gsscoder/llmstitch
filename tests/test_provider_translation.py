@@ -20,6 +20,7 @@ from llmstitch.providers.openrouter import OpenRouterAdapter
 from llmstitch.types import (
     Message,
     TextBlock,
+    ThinkingBlock,
     ToolDefinition,
     ToolResultBlock,
     ToolUseBlock,
@@ -152,6 +153,57 @@ def test_openai_parse_response_handles_bad_json_arguments() -> None:
     raw = SimpleNamespace(choices=[choice], usage=None)
     resp = OpenAIAdapter.parse_response(raw)
     assert resp.content[0].input == {"_raw": "not json"}  # type: ignore[union-attr]
+
+
+def test_openai_translate_messages_thinking_block_sets_reasoning_content() -> None:
+    msgs = [
+        Message(
+            role="assistant",
+            content=[ThinkingBlock(text="let me think"), TextBlock(text="42")],
+        ),
+    ]
+    out = OpenAIAdapter.translate_messages(msgs)
+    assert out[0]["reasoning_content"] == "let me think"
+    assert out[0]["content"] == "42"
+
+
+def test_openai_translate_messages_thinking_only_turn_uses_empty_string_content() -> None:
+    # DeepSeek rejects content=None on an assistant turn without tool_calls.
+    msgs = [Message(role="assistant", content=[ThinkingBlock(text="pondering")])]
+    out = OpenAIAdapter.translate_messages(msgs)
+    assert out[0]["reasoning_content"] == "pondering"
+    assert out[0]["content"] == ""
+
+
+def test_openai_parse_response_reasoning_content_becomes_thinking_block() -> None:
+    choice = SimpleNamespace(
+        message=SimpleNamespace(
+            content="answer",
+            reasoning_content="working it out",
+            tool_calls=None,
+        ),
+        finish_reason="stop",
+    )
+    raw = SimpleNamespace(choices=[choice], usage=None)
+    resp = OpenAIAdapter.parse_response(raw)
+    assert isinstance(resp.content[0], ThinkingBlock)
+    assert resp.content[0].text == "working it out"
+    assert isinstance(resp.content[1], TextBlock)
+    assert resp.content[1].text == "answer"
+
+
+def test_openai_parse_response_strips_leaked_deepseek_tool_markup() -> None:
+    choice = SimpleNamespace(
+        message=SimpleNamespace(
+            content="before <｜｜DSML｜｜tool_calls>garbage</｜｜DSML｜｜tool_calls> after",
+            reasoning_content=None,
+            tool_calls=None,
+        ),
+        finish_reason="stop",
+    )
+    raw = SimpleNamespace(choices=[choice], usage=None)
+    resp = OpenAIAdapter.parse_response(raw)
+    assert resp.text() == "before  after"
 
 
 # ---------- Gemini ---------- #

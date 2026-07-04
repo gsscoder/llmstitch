@@ -23,6 +23,8 @@ from llmstitch.types import (
     StreamDone,
     TextBlock,
     TextDelta,
+    ThinkingBlock,
+    ThinkingDelta,
     ToolResultBlock,
     ToolUseBlock,
     ToolUseDelta,
@@ -151,11 +153,12 @@ def _async_iter(items: list[Any]) -> AsyncIterator[Any]:
 def _openai_chunk(
     *,
     text: str | None = None,
+    reasoning: str | None = None,
     tool_calls: list[SimpleNamespace] | None = None,
     finish_reason: str | None = None,
     usage: SimpleNamespace | None = None,
 ) -> SimpleNamespace:
-    delta = SimpleNamespace(content=text, tool_calls=tool_calls)
+    delta = SimpleNamespace(content=text, reasoning_content=reasoning, tool_calls=tool_calls)
     choice = SimpleNamespace(delta=delta, finish_reason=finish_reason)
     return SimpleNamespace(choices=[choice], usage=usage)
 
@@ -232,6 +235,52 @@ async def test_openai_stream_enables_stream_flags() -> None:
     assert client.create_payload is not None
     assert client.create_payload["stream"] is True
     assert client.create_payload["stream_options"] == {"include_usage": True}
+
+
+async def test_openai_stream_assembles_thinking_and_text() -> None:
+    adapter = OpenAIAdapter.__new__(OpenAIAdapter)
+    chunks = [
+        _openai_chunk(reasoning="let me "),
+        _openai_chunk(reasoning="think"),
+        _openai_chunk(text="42"),
+        _openai_chunk(finish_reason="stop"),
+    ]
+    adapter._client = _FakeOpenAIClient(chunks)  # type: ignore[attr-defined]
+
+    events = [e async for e in adapter.stream(model="deepseek-test", messages=[])]
+
+    kinds = [type(e).__name__ for e in events]
+    assert kinds == [
+        "ThinkingDelta",
+        "ThinkingDelta",
+        "TextDelta",
+        "MessageStop",
+        "StreamDone",
+    ]
+    assert [e.text for e in events if isinstance(e, ThinkingDelta)] == ["let me ", "think"]
+
+    final = events[-1]
+    assert isinstance(final, StreamDone)
+    assert isinstance(final.response.content[0], ThinkingBlock)
+    assert final.response.content[0].text == "let me think"
+    assert final.response.text() == "42"
+
+
+async def test_openai_stream_strips_leaked_tool_markup_from_final_text() -> None:
+    adapter = OpenAIAdapter.__new__(OpenAIAdapter)
+    chunks = [
+        _openai_chunk(text="before "),
+        _openai_chunk(text="<｜｜DSML｜｜tool_calls>garbage</｜｜DSML｜｜tool_calls>"),
+        _openai_chunk(text=" after"),
+        _openai_chunk(finish_reason="stop"),
+    ]
+    adapter._client = _FakeOpenAIClient(chunks)  # type: ignore[attr-defined]
+
+    events = [e async for e in adapter.stream(model="deepseek-test", messages=[])]
+
+    final = events[-1]
+    assert isinstance(final, StreamDone)
+    assert final.response.text() == "before  after"
 
 
 # ---------- Anthropic stream assembly ---------- #
