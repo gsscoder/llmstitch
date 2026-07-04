@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -15,6 +16,8 @@ from ..types import (
     StreamEvent,
     TextBlock,
     TextDelta,
+    ThinkingBlock,
+    ThinkingDelta,
     ToolDefinition,
     ToolResultBlock,
     ToolUseBlock,
@@ -23,6 +26,21 @@ from ..types import (
     ToolUseStop,
 )
 from .base import ProviderAdapter
+
+# DeepSeek (and similar DeepSeek-derived models) can leak their native
+# tool-call sentinel format as literal text when the completion path omits
+# the `tools` param but the model still "wants" to call a tool. Nothing
+# parses these sentinels back into a structured tool call in that case, so
+# they must be stripped before the text reaches the user.
+_LEAKED_TOOL_CALL_RE = re.compile(
+    r"<｜｜DSML｜｜tool_calls>.*?</｜｜DSML｜｜tool_calls>",
+    re.DOTALL,
+)
+
+
+def _strip_leaked_tool_markup(text: str) -> str:
+    """Strip leaked DeepSeek-style native tool-call markup from completion text."""
+    return _LEAKED_TOOL_CALL_RE.sub("", text)
 
 
 class OpenAIAdapter(ProviderAdapter):
@@ -89,14 +107,21 @@ class OpenAIAdapter(ProviderAdapter):
                     if text_parts:
                         out.append({"role": "user", "content": "\n".join(text_parts)})
                 continue
-            # Assistant messages can carry text + tool_use blocks.
+            # Assistant messages can carry text + thinking + tool_use blocks.
             text_parts = [b.text for b in msg.content if isinstance(b, TextBlock)]
             tool_uses = [b for b in msg.content if isinstance(b, ToolUseBlock)]
             entry: dict[str, Any] = {"role": msg.role}
+            thinking_parts = [b.text for b in msg.content if isinstance(b, ThinkingBlock)]
+            if thinking_parts:
+                entry["reasoning_content"] = "".join(thinking_parts)
             if text_parts:
                 entry["content"] = "\n".join(text_parts)
             else:
-                entry["content"] = None
+                # DeepSeek-family APIs reject an assistant message whose `content`
+                # is `None` unless `tool_calls` is also set (a thinking-only turn
+                # has neither) — an empty string satisfies the "content or
+                # tool_calls must be set" contract without claiming real text.
+                entry["content"] = ""
             if tool_uses:
                 entry["tool_calls"] = [
                     {
@@ -131,9 +156,14 @@ class OpenAIAdapter(ProviderAdapter):
         choice = response.choices[0]
         message = choice.message
         content: list[ContentBlock] = []
+        reasoning = getattr(message, "reasoning_content", None)
+        if reasoning:
+            content.append(ThinkingBlock(text=reasoning))
         text = getattr(message, "content", None)
         if text:
-            content.append(TextBlock(text=text))
+            text = _strip_leaked_tool_markup(text)
+            if text.strip():
+                content.append(TextBlock(text=text))
         for call in getattr(message, "tool_calls", None) or []:
             try:
                 args = json.loads(call.function.arguments) if call.function.arguments else {}
@@ -178,6 +208,7 @@ class OpenAIAdapter(ProviderAdapter):
         payload.update(kwargs)
 
         text_buf: list[str] = []
+        thinking_buf: list[str] = []
         # Tool calls stream interleaved by index; the first delta for a new index
         # carries the id + function.name, later deltas carry argument fragments only.
         tool_calls: dict[int, dict[str, Any]] = {}
@@ -207,6 +238,10 @@ class OpenAIAdapter(ProviderAdapter):
             if text_piece:
                 text_buf.append(text_piece)
                 yield TextDelta(text=text_piece)
+            reasoning_piece = getattr(delta, "reasoning_content", None)
+            if reasoning_piece:
+                thinking_buf.append(reasoning_piece)
+                yield ThinkingDelta(text=reasoning_piece)
             for tc_delta in getattr(delta, "tool_calls", None) or []:
                 idx = getattr(tc_delta, "index", 0)
                 fn = getattr(tc_delta, "function", None)
@@ -226,9 +261,14 @@ class OpenAIAdapter(ProviderAdapter):
         yield MessageStop(stop_reason=stop_reason, usage=usage)
 
         content: list[ContentBlock] = []
+        thinking = "".join(thinking_buf)
+        if thinking:
+            content.append(ThinkingBlock(text=thinking))
         text = "".join(text_buf)
         if text:
-            content.append(TextBlock(text=text))
+            text = _strip_leaked_tool_markup(text)
+            if text.strip():
+                content.append(TextBlock(text=text))
         for idx in tool_call_order:
             tc = tool_calls[idx]
             try:

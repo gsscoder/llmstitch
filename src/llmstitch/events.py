@@ -99,6 +99,18 @@ class AgentStopped:
     run_id: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class ThinkingChunkReceived:
+    """A chunk of thinking/reasoning tokens emitted during a streaming turn.
+
+    Only fires on providers/models that support extended thinking and return
+    it incrementally (see `ThinkingDelta` in `llmstitch.types`).
+    """
+
+    text: str
+    run_id: str = ""
+
+
 Event = (
     AgentStarted
     | TurnStarted
@@ -109,6 +121,7 @@ Event = (
     | UsageUpdated
     | RetryAttemptEvent
     | AgentStopped
+    | ThinkingChunkReceived
 )
 
 
@@ -189,6 +202,7 @@ __all__ = [
     "ModelResponseReceived",
     "RetryAttemptEvent",
     "StopReason",
+    "ThinkingChunkReceived",
     "ToolExecutionCompleted",
     "ToolExecutionStarted",
     "TurnStarted",

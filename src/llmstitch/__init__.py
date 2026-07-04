@@ -14,11 +14,13 @@ from .events import (
     ModelRequestSent,
     ModelResponseReceived,
     RetryAttemptEvent,
+    ThinkingChunkReceived,
     ToolExecutionCompleted,
     ToolExecutionStarted,
     TurnStarted,
     UsageUpdated,
 )
+from .model_caps import ModelCaps, MODEL_CAPS, resolve_thinking_params
 from .result import AgentResult, AgentResultEvent
 from .retry import RetryAttempt, RetryPolicy
 from .tools import Skill, Tool, ToolRegistry, tool
@@ -34,6 +36,8 @@ from .types import (
     StreamEvent,
     TextBlock,
     TextDelta,
+    ThinkingBlock,
+    ThinkingDelta,
     TokenCount,
     ToolDefinition,
     ToolResultBlock,
@@ -60,12 +64,14 @@ __all__ = [
     "Message",
     "Role",
     "TextBlock",
+    "ThinkingBlock",
     "ToolUseBlock",
     "ToolResultBlock",
     "ContentBlock",
     "ToolDefinition",
     "CompletionResponse",
     "TextDelta",
+    "ThinkingDelta",
     "ToolUseStart",
     "ToolUseDelta",
     "ToolUseStop",
@@ -91,5 +97,8 @@ __all__ = [
     "AgentStopped",
     "AgentResult",
     "AgentResultEvent",
+    "ModelCaps",
+    "MODEL_CAPS",
+    "resolve_thinking_params",
     "__version__",
 ]
